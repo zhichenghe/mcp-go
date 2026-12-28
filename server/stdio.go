@@ -951,18 +951,11 @@ func (s *stdioSession) handleSamplingResponse(rawMessage json.RawMessage) bool {
 	if response.Error != nil {
 		samplingResp.err = fmt.Errorf("sampling request failed: %s", response.Error.Message)
 	} else {
-		var result mcp.CreateMessageResult
-		if err := json.Unmarshal(response.Result, &result); err != nil {
-			samplingResp.err = fmt.Errorf("failed to unmarshal sampling response: %w", err)
+		result, err := mcp.ParseCreateMessageResult(response.Result)
+		if err != nil {
+			samplingResp.err = err
 		} else {
-			// Parse content from map[string]any to proper Content type (TextContent, ImageContent, AudioContent)
-			content, err := mcp.ParseSamplingContent(result.Content)
-			if err != nil {
-				samplingResp.err = fmt.Errorf("failed to parse sampling response content: %w", err)
-			} else {
-				result.Content = content
-				samplingResp.result = &result
-			}
+			samplingResp.result = &result
 		}
 	}
 

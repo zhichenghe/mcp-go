@@ -837,26 +837,63 @@ func ParseCreateMessageParams(data json.RawMessage) (CreateMessageParams, error)
 	return params, nil
 }
 
+// decodeToolUseInput preserves integers outside the safe float64 range,
+// including numbers nested in objects or arrays.
+func decodeToolUseInput(raw json.RawMessage) (any, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var input any
+	if err := decoder.Decode(&input); err != nil {
+		return nil, err
+	}
+	return preserveToolUseInputNumbers(input), nil
+}
+
+func preserveToolUseInputNumbers(input any) any {
+	switch value := input.(type) {
+	case json.Number:
+		if integer, ok := integerRequestNumber(value); ok {
+			n, ok := integer.(int64)
+			if !ok || n < minSafeInteger || n > maxSafeInteger {
+				return value
+			}
+		}
+		if f, err := value.Float64(); err == nil {
+			return f
+		}
+	case map[string]any:
+		for key, member := range value {
+			value[key] = preserveToolUseInputNumbers(member)
+		}
+	case []any:
+		for i, member := range value {
+			value[i] = preserveToolUseInputNumbers(member)
+		}
+	}
+	return input
+}
+
 func parseWireSamplingContent(value any, raw json.RawMessage) (any, error) {
 	content, err := ParseSamplingContent(value)
 	if err != nil {
 		return nil, err
 	}
 	switch blocks := content.(type) {
-	case ToolResultContent:
-		if blocks.StructuredContent != nil {
-			var fields map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &fields); err != nil {
-				return nil, err
-			}
-			blocks.RawStructuredContent = fields["structuredContent"]
-		}
-		return blocks, nil
+	case Content:
+		return restoreWireSamplingContent(blocks, raw)
 	case []Content:
-		var fields []map[string]json.RawMessage
+		var fields []json.RawMessage
 		for i, block := range blocks {
-			result, ok := block.(ToolResultContent)
-			if !ok || result.StructuredContent == nil {
+			switch block := block.(type) {
+			case ToolUseContent:
+			case ToolResultContent:
+				if block.StructuredContent == nil {
+					continue
+				}
+			default:
 				continue
 			}
 			if fields == nil {
@@ -864,11 +901,61 @@ func parseWireSamplingContent(value any, raw json.RawMessage) (any, error) {
 					return nil, err
 				}
 			}
-			result.RawStructuredContent = fields[i]["structuredContent"]
-			blocks[i] = result
+			blocks[i], err = restoreWireSamplingContent(block, fields[i])
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	return content, nil
+}
+
+func restoreWireSamplingContent(content Content, raw json.RawMessage) (Content, error) {
+	switch block := content.(type) {
+	case ToolUseContent:
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return nil, err
+		}
+		input, err := decodeToolUseInput(fields["input"])
+		if err != nil {
+			return nil, err
+		}
+		block.Input = input
+		return block, nil
+	case ToolResultContent:
+		if block.StructuredContent != nil {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				return nil, err
+			}
+			block.RawStructuredContent = fields["structuredContent"]
+		}
+		return block, nil
+	default:
+		return content, nil
+	}
+}
+
+// ParseCreateMessageResult decodes a sampling response from the wire,
+// preserving exact tool input integers and raw structured tool results.
+func ParseCreateMessageResult(data json.RawMessage) (CreateMessageResult, error) {
+	var result CreateMessageResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		return CreateMessageResult{}, fmt.Errorf("failed to unmarshal sampling response: %w", err)
+	}
+	var wire struct {
+		Content json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return CreateMessageResult{}, err
+	}
+	content, err := parseWireSamplingContent(result.Content, wire.Content)
+	if err != nil {
+		return CreateMessageResult{}, fmt.Errorf("failed to parse sampling response content: %w", err)
+	}
+	result.Content = content
+	return result, nil
 }
 
 // resultEnvelope holds the fields a result carries outside its payload: the
